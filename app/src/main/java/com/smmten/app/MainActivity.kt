@@ -1,658 +1,601 @@
 package com.smmten.app
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.app.DownloadManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.drawerlayout.widget.DrawerLayout
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import org.json.JSONObject
 
 /**
- * Shell: website top bar (hamburger, SMMTEN logo, bell, currency
- * pill, theme toggle, avatar) + hamburger drawer + Telegram /
- * WhatsApp floating buttons. NO bottom bar — same-to-same website
- * mobile view, per the approved v2 design.
+ * SMM TEN WebView app (Sharif's order, 15 Dec 2026: "ওয়েব ভিউই বানান").
+ * Main screen is the real https://smmten.com website in a full-screen
+ * WebView, so design/options/features are same-to-same by construction.
+ * Native layer keeps only App Manager features: device registration
+ * with reinstall dedupe, config popup/banner, maintenance, in-app
+ * update, FCM push + notification inbox (discreet bell button).
  */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var drawer: DrawerLayout
-    private lateinit var content: FrameLayout
-    private lateinit var drawerPanel: LinearLayout
-    private lateinit var topBar: LinearLayout
-    private lateinit var loadingBar: ProgressBar
+    private lateinit var webView: WebView
+    private lateinit var swipe: SwipeRefreshLayout
+    private lateinit var progress: ProgressBar
+    private lateinit var splash: View
+    private lateinit var errorBox: View
+    private lateinit var bannerBox: LinearLayout
     private var bellBadge: TextView? = null
-    private var currencyPill: TextView? = null
-    private var avatarView: TextView? = null
-
-    var currentRoute: String = "home"
-        private set
-
-    private var imagePickCallback: ((java.io.File?) -> Unit)? = null
-    private val imagePicker = registerForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.GetContent()
-    ) { uri ->
-        val cb = imagePickCallback
-        imagePickCallback = null
-        if (uri == null) {
-            cb?.invoke(null)
-            return@registerForActivityResult
-        }
-        Net.bg {
-            val file = try {
-                val ext = when (contentResolver.getType(uri)) {
-                    "image/png" -> "png"
-                    "image/gif" -> "gif"
-                    else -> "jpg"
-                }
-                val dest = java.io.File(cacheDir, "ticket-attachment.$ext")
-                contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().use { input.copyTo(it) }
-                }
-                if (dest.length() in 1..(5 * 1024 * 1024)) dest else null
-            } catch (_: Exception) {
-                null
-            }
-            Net.ui { cb?.invoke(file) }
-        }
-    }
-
-    /** Pick an image (ticket attachment); callback gets a cache file ≤5MB or null. */
-    fun pickImage(callback: (java.io.File?) -> Unit) {
-        imagePickCallback = callback
-        try {
-            imagePicker.launch("image/*")
-        } catch (_: Exception) {
-            imagePickCallback = null
-            callback(null)
-        }
-    }
-    private val backStack = mutableListOf<Pair<String, String?>>()
-    private var popupShownFor: String = ""
+    private var firstPageLoaded = false
+    private var popupShownFor = ""
     private var updateChecked = false
+    private var pendingInbox = false
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
 
+    private val filePicker = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val cb = fileCallback
+        fileCallback = null
+        if (cb == null) return@registerForActivityResult
+        val uris = if (result.resultCode == RESULT_OK) {
+            WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        } else null
+        cb.onReceiveValue(uris)
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int, radius: Float, stroke: Int? = null) =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(color)
+            cornerRadius = radius * resources.displayMetrics.density
+            if (stroke != null) setStroke(dp(1), stroke)
+        }
+
+    private fun text(s: String, size: Float, bold: Boolean = false,
+                     color: Int = Color.WHITE, gravity: Int = Gravity.START) =
+        TextView(this).apply {
+            text = s
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+            setTextColor(color)
+            this.gravity = gravity
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+        }
+
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Ui.initTheme(this)
-        Panel.restore(this)
-        buildShell()
-        handleIntent(intent)
-        if (currentRoute == "home" && !Panel.loggedIn) currentRoute = "login"
-        navigate(currentRoute, replace = true)
+
+        val root = FrameLayout(this).apply { setBackgroundColor(NAVY) }
+        // Proper status-bar / navigation-bar insets: nothing under the
+        // phone status bar (the v1.0.0 overlap complaint).
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or
+                    WindowInsetsCompat.Type.navigationBars()
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        root.addView(column)
+
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = android.content.res.ColorStateList.valueOf(ORANGE)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3)
+            )
+        }
+        column.addView(progress)
+
+        bannerBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(bannerBox)
+
+        webView = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(NAVY)
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                // Normal mobile Chrome UA (no "; wv"): Google login and
+                // Cloudflare treat it as a real browser.
+                userAgentString =
+                    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                setSupportZoom(false)
+                builtInZoomControls = false
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                textZoom = 100
+                cacheMode = WebSettings.LOAD_DEFAULT
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mediaPlaybackRequiresUserGesture = false
+                javaScriptCanOpenWindowsAutomatically = true
+                setSupportMultipleWindows(false)
+                safeBrowsingEnabled = true
+            }
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            webViewClient = Client()
+            webChromeClient = Chrome()
+            setDownloadListener { url, userAgent, contentDisposition, mime, _ ->
+                downloadFile(url, userAgent, contentDisposition, mime)
+            }
+        }
+
+        swipe = SwipeRefreshLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            setColorSchemeColors(ORANGE, PINK)
+            setOnChildScrollUpCallback { _, _ -> webView.scrollY > 0 }
+            setOnRefreshListener { webView.reload() }
+            addView(webView)
+        }
+        column.addView(swipe)
+
+        // Splash overlay (website colours) until first page loads.
+        splash = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(NAVY)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val logo = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            logo.addView(text("SMM", 34f, true, Color.WHITE))
+            logo.addView(text("TEN", 34f, true, ORANGE))
+            addView(logo)
+            addView(text("SOCIAL MEDIA MARKETING", 11f, true,
+                Color.parseColor("#9AA3C7"), Gravity.CENTER))
+            val bar = ProgressBar(this@MainActivity).apply {
+                indeterminateTintList =
+                    android.content.res.ColorStateList.valueOf(ORANGE)
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                    topMargin = dp(28)
+                }
+            }
+            addView(bar)
+        }
+        root.addView(splash)
+
+        // Offline / error overlay with Retry.
+        errorBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(NAVY)
+            setPadding(dp(32), dp(32), dp(32), dp(32))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            visibility = View.GONE
+            addView(text("SMM", 28f, true, Color.WHITE, Gravity.CENTER))
+            addView(text("No connection", 20f, true, Color.WHITE, Gravity.CENTER).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(18) }
+            })
+            addView(text(
+                "Check your internet connection and try again.",
+                14f, false, Color.parseColor("#9AA3C7"), Gravity.CENTER
+            ).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            })
+            addView(text("Retry", 16f, true, Color.WHITE, Gravity.CENTER).apply {
+                background = rounded(ORANGE, 14f)
+                setPadding(dp(44), dp(14), dp(44), dp(14))
+                isClickable = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(24) }
+                setOnClickListener {
+                    errorBox.visibility = View.GONE
+                    splash.visibility = View.VISIBLE
+                    webView.reload()
+                }
+            })
+        }
+        root.addView(errorBox)
+
+        // Discreet native bell (notifications / share / update menu),
+        // sitting above the website's own WhatsApp floating button.
+        root.addView(bellButton())
+
+        setContentView(root)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webView.canGoBack()) webView.goBack()
+                else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+
+        val startUrl = intentUrl(intent) ?: HOME
+        if (intent?.getStringExtra("route") == "notifications") pendingInbox = true
+        webView.loadUrl(startUrl)
         startup()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIntent(intent)
-        navigate(currentRoute, replace = true)
+        setIntent(intent)
+        if (intent.getStringExtra("route") == "notifications") pendingInbox = true
+        intentUrl(intent)?.let { webView.loadUrl(it) }
+        if (pendingInbox && firstPageLoaded) {
+            pendingInbox = false
+            showInbox()
+        }
+        refreshBell()
     }
 
-    private fun handleIntent(intent: Intent?) {
-        intent ?: return
-        val route = intent.getStringExtra("route")
-        if (!route.isNullOrBlank()) currentRoute = route
-        val data = intent.data
-        if (data != null && data.host == "smmten.com") {
-            val path = data.path ?: ""
-            currentRoute = when {
-                path.contains("reset") || path.contains("password") -> "setpassword"
-                path.contains("services") -> "services"
-                path.contains("orders") -> "orders"
-                path.contains("addfunds") -> "addfunds"
-                path.contains("tickets") -> "tickets"
-                else -> if (Panel.loggedIn) "home" else "login"
-            }
-            intent.putExtra("deep_link", data.toString())
-        }
-        val pushUrl = intent.getStringExtra("push_url")
-        if (!pushUrl.isNullOrBlank() && pushUrl.startsWith("https://")) {
-            openTab(pushUrl)
-        }
+    override fun onPause() {
+        CookieManager.getInstance().flush()
+        super.onPause()
     }
 
-    // ---------------- shell ----------------
-
-    private fun buildShell() {
-        drawer = DrawerLayout(this).apply {
-            setBackgroundColor(Ui.bg)
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        val main = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Ui.bg)
-        }
-        topBar = buildTopBar()
-        main.addView(topBar)
-        loadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = true
-            visibility = View.GONE
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(Ui.pink)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 3)
-            )
-        }
-        main.addView(loadingBar)
-        val bodyFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        }
-        content = FrameLayout(this)
-        bodyFrame.addView(
-            content,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-        bodyFrame.addView(floatingButton(telegram = true))
-        bodyFrame.addView(floatingButton(telegram = false))
-        main.addView(bodyFrame)
-        drawer.addView(
-            main,
-            DrawerLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-        drawerPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Ui.card)
-        }
-        drawer.addView(
-            drawerPanel,
-            DrawerLayout.LayoutParams(
-                Ui.dp(this, 300), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START
-            )
-        )
-        setContentView(drawer)
-        rebuildDrawer()
+    override fun onResume() {
+        super.onResume()
+        refreshBell()
     }
 
-    private fun buildTopBar(): LinearLayout {
-        val ctx = this
-        val bar = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Ui.card)
-            setPadding(Ui.dp(ctx, 10), Ui.dp(ctx, 8), Ui.dp(ctx, 10), Ui.dp(ctx, 8))
-        }
-        bar.addView(Ui.iconButton(ctx, R.drawable.ic_menu, Ui.ink, Ui.chipBg) {
-            rebuildDrawer()
-            drawer.openDrawer(Gravity.START)
-        })
-        // Logo: S + SMMTEN
-        val logo = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(Ui.dp(ctx, 10), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            isClickable = true
-            setOnClickListener { navigate(if (Panel.loggedIn) "home" else "login") }
-        }
-        val logoRow = Ui.row(ctx)
-        logoRow.addView(Ui.text(ctx, "S ", 19f, true, Ui.blue))
-        logoRow.addView(Ui.text(ctx, "SMM", 19f, true, Ui.ink))
-        logoRow.addView(Ui.text(ctx, "TEN", 19f, true, Ui.orange))
-        logo.addView(logoRow)
-        logo.addView(Ui.text(ctx, "SOCIAL MEDIA MARKETING", 7.5f, true, Ui.muted))
-        bar.addView(logo)
-        // Bell with badge
-        val bellFrame = FrameLayout(ctx)
-        bellFrame.addView(
-            Ui.iconButton(ctx, R.drawable.ic_bell, Ui.pink, Ui.chipBg) {
-                navigate("notifications")
-            }
-        )
-        bellBadge = TextView(ctx).apply {
-            setTextColor(Color.WHITE)
-            textSize = 10f
-            gravity = Gravity.CENTER
-            background = Ui.circle(Ui.red)
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                Ui.dp(ctx, 18), Ui.dp(ctx, 18), Gravity.TOP or Gravity.END
-            )
-        }
-        bellFrame.addView(bellBadge)
-        bar.addView(bellFrame)
-        bar.addView(Ui.hSpacer(ctx, 6))
-        // Currency pill
-        currencyPill = TextView(ctx).apply {
-            setTextColor(Ui.ink)
-            textSize = 13f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = Ui.rounded(Ui.chipBg, 20f, Ui.line)
-            setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 9), Ui.dp(ctx, 12), Ui.dp(ctx, 9))
-            isClickable = true
-            setOnClickListener { currencyDialog() }
-        }
-        bar.addView(currencyPill)
-        bar.addView(Ui.hSpacer(ctx, 6))
-        // Theme toggle
-        bar.addView(
-            Ui.iconButton(
-                ctx,
-                if (Ui.dark) R.drawable.ic_sun else R.drawable.ic_moon,
-                Ui.pink, Ui.chipBg
-            ) {
-                Ui.toggleTheme(ctx)
-                recreate()
-            }
-        )
-        bar.addView(Ui.hSpacer(ctx, 6))
-        avatarView = Ui.avatar(ctx, Panel.user.username.ifBlank { "S" }, 40)
-        avatarView?.isClickable = true
-        avatarView?.setOnClickListener {
-            navigate(if (Panel.loggedIn) "account" else "login")
-        }
-        bar.addView(avatarView)
-        // gradient underline like the website
-        val wrap = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-        wrap.addView(bar)
-        wrap.addView(View(ctx).apply {
-            background = Ui.gradient(0f)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(ctx, 3)
-            )
-        })
-        return wrap
+    private fun intentUrl(intent: Intent?): String? {
+        val push = intent?.getStringExtra("push_url")
+        if (!push.isNullOrBlank() && push.startsWith("https://")) return push
+        val data = intent?.data
+        if (data != null && data.scheme == "https") return data.toString()
+        return null
     }
 
-    private fun floatingButton(telegram: Boolean): FrameLayout {
-        val ctx = this
-        val frame = FrameLayout(ctx)
-        val btn = Ui.iconButton(
-            ctx,
-            if (telegram) R.drawable.ic_telegram else R.drawable.ic_whatsapp,
-            Color.WHITE,
-            if (telegram) Ui.blue else Ui.whatsapp,
-            52
-        ) {
-            val link = if (telegram) Manager.config.telegram else Manager.config.whatsapp
-            openTab(
-                link.ifBlank {
-                    if (telegram) "https://t.me/smmten" else "https://wa.me/"
+    // ---------------- WebView clients ----------------
+
+    private inner class Client : WebViewClient() {
+        override fun shouldOverrideUrlLoading(
+            view: WebView?, request: WebResourceRequest?
+        ): Boolean {
+            val url = request?.url?.toString() ?: return false
+            return handleUrl(url)
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            return handleUrl(url)
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            swipe.isRefreshing = false
+            CookieManager.getInstance().flush()
+            if (!firstPageLoaded) {
+                firstPageLoaded = true
+                splash.visibility = View.GONE
+                if (pendingInbox) {
+                    pendingInbox = false
+                    showInbox()
                 }
-            )
+            }
+            if (url != null && isPanelUrl(url)) detectUsername()
         }
-        // round the background
-        btn.background = Ui.circle(if (telegram) Ui.blue else Ui.whatsapp)
+
+        override fun onReceivedError(
+            view: WebView?, request: WebResourceRequest?, error: WebResourceError?
+        ) {
+            if (request?.isForMainFrame == true) {
+                swipe.isRefreshing = false
+                splash.visibility = View.GONE
+                errorBox.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun isPanelUrl(url: String): Boolean {
+        val host = Uri.parse(url).host ?: return false
+        return host == "smmten.com" || host.endsWith(".smmten.com")
+    }
+
+    /** Returns true when the URL was handled outside the WebView. */
+    private fun handleUrl(url: String): Boolean {
+        val uri = Uri.parse(url)
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: ""
+        when (scheme) {
+            "http", "https" -> {
+                // Telegram / WhatsApp links open their apps; everything
+                // else (panel, Google login, payment gateways) stays in
+                // the WebView so sessions and redirects keep working.
+                if (host == "t.me" || host == "telegram.me" ||
+                    host == "wa.me" || host == "api.whatsapp.com" ||
+                    host == "chat.whatsapp.com"
+                ) {
+                    openExternal(uri)
+                    return true
+                }
+                return false
+            }
+            "intent" -> {
+                try {
+                    val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+                    val fallback = intent.getStringExtra("browser_fallback_url")
+                    try {
+                        startActivity(intent)
+                    } catch (_: Exception) {
+                        if (!fallback.isNullOrBlank()) webView.loadUrl(fallback)
+                    }
+                } catch (_: Exception) {}
+                return true
+            }
+            else -> {
+                // tel:, mailto:, sms:, whatsapp:, tg:, bkash: etc.
+                openExternal(uri)
+                return true
+            }
+        }
+    }
+
+    private fun openExternal(uri: Uri) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
+        } catch (_: Exception) {
+            Toast.makeText(this, "No app found to open this link", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private inner class Chrome : WebChromeClient() {
+        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            progress.progress = newProgress
+            progress.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+        }
+
+        override fun onShowFileChooser(
+            webView: WebView?,
+            callback: ValueCallback<Array<Uri>>?,
+            params: FileChooserParams?
+        ): Boolean {
+            fileCallback?.onReceiveValue(null)
+            fileCallback = callback
+            return try {
+                val intent = params?.createIntent()
+                    ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        type = "image/*"
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                    }
+                filePicker.launch(intent)
+                true
+            } catch (_: Exception) {
+                fileCallback = null
+                false
+            }
+        }
+    }
+
+    private fun downloadFile(
+        url: String, userAgent: String?, contentDisposition: String?, mime: String?
+    ) {
+        try {
+            val name = URLUtil.guessFileName(url, contentDisposition, mime)
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                setMimeType(mime)
+                addRequestHeader("User-Agent", userAgent ?: webView.settings.userAgentString)
+                CookieManager.getInstance().getCookie(url)?.let {
+                    addRequestHeader("Cookie", it)
+                }
+                setTitle(name)
+                setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                )
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            }
+            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            Toast.makeText(this, "Downloading $name", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            openExternal(Uri.parse(url))
+        }
+    }
+
+    /** Link the App Manager device footprint to the panel username. */
+    private fun detectUsername() {
+        val js = """
+            (function(){
+              var t = document.body ? document.body.innerText : '';
+              var m = t.match(/Good (?:Morning|Afternoon|Evening),?\s+([A-Za-z0-9_.\-]+)/);
+              if (m) return m[1];
+              var els = document.querySelectorAll('[class*="user-name"],[class*="username"]');
+              for (var i = 0; i < els.length; i++) {
+                var v = (els[i].innerText || '').trim();
+                if (v && v.length < 40 && v.indexOf(' ') < 0) return v;
+              }
+              return '';
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { raw ->
+            try {
+                val name = JSONObject("{\"v\":$raw}").optString("v").trim()
+                if (name.isNotBlank() && name != Store.get(this, "username")) {
+                    Store.put(this, "username", name)
+                    Net.bg { Manager.registerDevice(this) }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    // ---------------- native bell + menu + inbox ----------------
+
+    private fun bellButton(): View {
+        val frame = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(52), dp(52),
+                Gravity.BOTTOM or Gravity.END).apply {
+                rightMargin = dp(14)
+                bottomMargin = dp(96) // above the site's WhatsApp button
+            }
+            elevation = dp(6).toFloat()
+        }
+        val btn = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(235, 27, 18, 48))
+                setStroke(dp(1), Color.argb(90, 255, 255, 255))
+            }
+            isClickable = true
+            setOnClickListener { showMenu() }
+            layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER)
+        }
+        btn.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_bell)
+            setColorFilter(Color.WHITE)
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+        })
         frame.addView(btn)
-        val dot = View(ctx).apply {
-            background = Ui.circle(Ui.red)
-            layoutParams = FrameLayout.LayoutParams(
-                Ui.dp(ctx, 12), Ui.dp(ctx, 12), Gravity.TOP or Gravity.END
-            )
+        bellBadge = text("", 10f, true, Color.WHITE, Gravity.CENTER).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#E5484D"))
+            }
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(18), dp(18),
+                Gravity.TOP or Gravity.END)
         }
-        frame.addView(dot)
-        frame.layoutParams = FrameLayout.LayoutParams(
-            Ui.dp(ctx, 56), Ui.dp(ctx, 56),
-            Gravity.BOTTOM or if (telegram) Gravity.START else Gravity.END
-        ).apply {
-            leftMargin = Ui.dp(ctx, 14); rightMargin = Ui.dp(ctx, 14)
-            bottomMargin = Ui.dp(ctx, 16)
-        }
-        frame.elevation = Ui.dp(ctx, 6).toFloat()
+        frame.addView(bellBadge)
         return frame
     }
 
-    // ---------------- drawer ----------------
-
-    data class DrawerItem(val route: String, val label: String, val icon: Int)
-
-    private val drawerItems = listOf(
-        DrawerItem("dashboard", "Dashboard", R.drawable.ic_dashboard),
-        DrawerItem("home", "New Order", R.drawable.ic_order),
-        DrawerItem("services", "Services", R.drawable.ic_list),
-        DrawerItem("orders", "My Orders", R.drawable.ic_order),
-        DrawerItem("massorder", "Mass Order", R.drawable.ic_list),
-        DrawerItem("addfunds", "Add Funds", R.drawable.ic_wallet),
-        DrawerItem("tickets", "Tickets", R.drawable.ic_ticket),
-        DrawerItem("refer", "Refer & Earn", R.drawable.ic_person),
-        DrawerItem("refill", "Refill", R.drawable.ic_refresh),
-        DrawerItem("refunds", "Refunds", R.drawable.ic_wallet),
-        DrawerItem("api", "API", R.drawable.ic_info),
-        DrawerItem("childpanel", "Child Panel", R.drawable.ic_dashboard),
-        DrawerItem("updates", "Updates", R.drawable.ic_bell),
-        DrawerItem("recent", "Recently Completed", R.drawable.ic_order),
-        DrawerItem("blog", "Blog", R.drawable.ic_list),
-        DrawerItem("faq", "FAQ", R.drawable.ic_info),
-        DrawerItem("terms", "Terms & Rules", R.drawable.ic_shield),
-        DrawerItem("account", "Account", R.drawable.ic_person)
-    )
-
-    private fun rebuildDrawer() {
-        val ctx = this
-        drawerPanel.removeAllViews()
-        // Header: dark purple, avatar + username + balance (website drawer)
-        val header = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            background = Ui.heroGradient()
-            setPadding(Ui.dp(ctx, 18), Ui.dp(ctx, 22), Ui.dp(ctx, 18), Ui.dp(ctx, 18))
-        }
-        val headRow = Ui.row(ctx)
-        headRow.addView(Ui.avatar(ctx, Panel.user.username.ifBlank { "S" }, 52))
-        val headTexts = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(Ui.dp(ctx, 12), 0, 0, 0)
-        }
-        headTexts.addView(
-            Ui.text(
-                ctx,
-                if (Panel.loggedIn) Panel.user.username else "Welcome",
-                18f, true, Color.WHITE
-            )
-        )
-        headTexts.addView(
-            Ui.text(
-                ctx,
-                if (Panel.loggedIn) {
-                    listOf(Panel.user.level, Panel.user.levelNote)
-                        .filter { it.isNotBlank() }.joinToString(" · ")
-                        .ifBlank { Panel.user.email }
-                } else "Sign in to your account",
-                12f, false, Color.parseColor("#D8CCF5")
-            )
-        )
-        headRow.addView(headTexts)
-        header.addView(headRow)
-        header.addView(Ui.spacer(ctx, 14))
-        header.addView(Ui.text(ctx, "Available balance", 12f, false, Color.parseColor("#D8CCF5")))
-        header.addView(
-            Ui.text(
-                ctx,
-                if (Panel.loggedIn) "${Panel.user.balance} ${Panel.user.currency}" else "—",
-                24f, true, Color.WHITE
-            )
-        )
-        drawerPanel.addView(header)
-        val scroll = ScrollView(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        }
-        val list = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 12), Ui.dp(ctx, 12), Ui.dp(ctx, 12))
-        }
-        val items = if (Panel.loggedIn) drawerItems else listOf(
-            DrawerItem("login", "Sign In", R.drawable.ic_person),
-            DrawerItem("services", "Services", R.drawable.ic_list),
-            DrawerItem("api", "API", R.drawable.ic_info),
-            DrawerItem("blog", "Blog", R.drawable.ic_list),
-            DrawerItem("faq", "FAQ", R.drawable.ic_info),
-            DrawerItem("terms", "Terms & Rules", R.drawable.ic_shield)
-        )
-        items.forEach { item ->
-            list.addView(drawerRow(item))
-        }
-        // footer links (About / Contact / Privacy)
-        list.addView(Ui.divider(ctx))
-        listOf(
-            "about" to "About Us",
-            "contact" to "Contact Us",
-            "privacy" to "Privacy Policy"
-        ).forEach { (route, label) ->
-            list.addView(drawerRow(DrawerItem(route, label, R.drawable.ic_info), small = true))
-        }
-        list.addView(Ui.spacer(ctx, 10))
-        list.addView(
-            Ui.muted(ctx, Manager.config.copyright.ifBlank { "SMM TEN" }, 11f)
-                .apply { gravity = Gravity.CENTER }
-        )
-        scroll.addView(list)
-        drawerPanel.addView(scroll)
-        if (Panel.loggedIn) {
-            val logout = Ui.outlineButton(ctx, "Logout", Ui.red) {
-                drawer.closeDrawers()
-                confirm("Logout", "Sign out of SMM TEN?", "Logout") {
-                    Net.bg { Panel.logout(ctx) }
-                    backStack.clear()
-                    navigate("login", replace = true)
-                    refreshShell()
-                }
-            }
-            val wrap = LinearLayout(ctx).apply {
-                setPadding(Ui.dp(ctx, 14), Ui.dp(ctx, 8), Ui.dp(ctx, 14), Ui.dp(ctx, 16))
-                addView(logout)
-            }
-            drawerPanel.addView(wrap)
-        }
-    }
-
-    private fun drawerRow(item: DrawerItem, small: Boolean = false): View {
-        val ctx = this
-        val selected = currentRoute == item.route
-        val row = Ui.row(ctx).apply {
-            setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 11), Ui.dp(ctx, 12), Ui.dp(ctx, 11))
-            if (selected) background = Ui.rounded(
-                Color.argb(26, 247, 37, 94), 12f
-            )
-            isClickable = true
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = Ui.dp(ctx, 2) }
-            setOnClickListener {
-                drawer.closeDrawers()
-                navigate(item.route)
-            }
-        }
-        row.addView(
-            Ui.icon(
-                ctx, item.icon,
-                if (selected) Ui.pink else Ui.muted, if (small) 20 else 22
-            )
-        )
-        row.addView(Ui.hSpacer(ctx, 14))
-        row.addView(
-            Ui.text(
-                ctx, item.label, if (small) 13.5f else 15f, selected,
-                if (selected) Ui.pink else Ui.ink
-            ).apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-        )
-        if (item.route == "tickets" && Panel.user.unreadTickets > 0) {
-            row.addView(Ui.badge(ctx, Panel.user.unreadTickets.toString(), Ui.red))
-        }
-        return row
-    }
-
-    // ---------------- navigation ----------------
-
-    fun navigate(route: String, arg: String? = null, replace: Boolean = false) {
-        if (!replace && route != currentRoute) {
-            backStack.add(currentRoute to null)
-            if (backStack.size > 30) backStack.removeAt(0)
-        }
-        currentRoute = route
-        content.removeAllViews()
-        val view: View = when (route) {
-            "login" -> ScreensAuth.login(this)
-            "signup" -> ScreensAuth.signup(this)
-            "forgot" -> ScreensAuth.forgot(this)
-            "setpassword" -> ScreensAuth.setPassword(this, intent?.getStringExtra("deep_link"))
-            "twofa" -> ScreensAuth.twoFactor(this)
-            "home" -> ScreensHome.home(this, arg)
-            "dashboard" -> ScreensInfo.dashboard(this)
-            "services" -> ScreensLists.services(this)
-            "orders" -> ScreensLists.orders(this)
-            "massorder" -> ScreensLists.massOrder(this)
-            "addfunds" -> ScreensMoney.addFunds(this)
-            "tickets" -> ScreensSupport.tickets(this)
-            "ticket" -> ScreensSupport.ticketThread(this, arg ?: "")
-            "refer" -> ScreensMoney.refer(this)
-            "refill" -> ScreensLists.refill(this)
-            "refunds" -> ScreensLists.refunds(this)
-            "api" -> ScreensInfo.apiDocs(this)
-            "childpanel" -> ScreensMoney.childPanel(this)
-            "updates" -> ScreensLists.updates(this)
-            "recent" -> ScreensLists.recentlyCompleted(this)
-            "blog" -> ScreensInfo.blog(this)
-            "blogpost" -> ScreensInfo.blogPost(this, arg ?: "")
-            "faq" -> ScreensInfo.faq(this)
-            "terms" -> ScreensInfo.terms(this)
-            "account" -> ScreensSupport.account(this)
-            "notifications" -> ScreensInfo.notifications(this)
-            "about" -> ScreensInfo.staticPage(this, "/about-us", "About Us")
-            "contact" -> ScreensInfo.staticPage(this, "/contact-us", "Contact Us")
-            "privacy" -> ScreensInfo.staticPage(this, "/privacy-policy", "Privacy Policy")
-            else -> ScreensHome.home(this, arg)
-        }
-        content.addView(
-            view,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-        topBar.visibility = if (route in listOf("login", "signup", "forgot", "twofa", "setpassword")) {
-            View.GONE
-        } else View.VISIBLE
-        refreshShell()
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (drawer.isDrawerOpen(Gravity.START)) {
-            drawer.closeDrawers()
-            return
-        }
-        if (backStack.isNotEmpty()) {
-            val (route, arg) = backStack.removeAt(backStack.size - 1)
-            navigate(route, arg, replace = true)
-        } else {
-            @Suppress("DEPRECATION")
-            super.onBackPressed()
-        }
-    }
-
-    fun refreshShell() {
-        val unread = PushService.unread(this) + Panel.user.unreadTickets
+    private fun refreshBell() {
+        val unread = PushService.unread(this)
         bellBadge?.apply {
             text = unread.toString()
             visibility = if (unread > 0) View.VISIBLE else View.GONE
         }
-        currencyPill?.text = currencySymbol(Panel.user.currency) + " " + Panel.user.currency
-        avatarView?.text = Panel.user.username.trim().firstOrNull()?.uppercase() ?: "S"
     }
 
-    fun currencySymbol(code: String): String = when (code.uppercase()) {
-        "USD" -> "$"
-        "BDT" -> "Tk"
-        "EUR" -> "€"
-        "GBP" -> "£"
-        "INR" -> "₹"
-        "PKR" -> "Rs"
-        else -> code
-    }
-
-    private fun currencyDialog() {
-        val currencies = listOf("BDT", "USD", "EUR", "GBP", "INR", "PKR")
+    private fun showMenu() {
+        val items = arrayOf("Notifications", "Share App", "Check for Update", "Reload")
         AlertDialog.Builder(this)
-            .setTitle("Currency")
-            .setItems(currencies.map { "${currencySymbol(it)}  $it" }.toTypedArray()) { _, which ->
-                val code = currencies[which]
-                Net.bg { Panel.setCurrency(this, code) }
-                Panel.user.currency = code
-                refreshShell()
-                navigate(currentRoute, replace = true)
+            .setTitle("SMM TEN")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showInbox()
+                    1 -> shareApp()
+                    2 -> checkUpdate(manual = true)
+                    3 -> webView.reload()
+                }
             }
             .show()
     }
 
-    // ---------------- helpers for screens ----------------
-
-    fun toast(msg: String) {
-        if (msg.isNotBlank()) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-    }
-
-    fun setLoading(show: Boolean) {
-        loadingBar.visibility = if (show) View.VISIBLE else View.GONE
-    }
-
-    fun confirm(title: String, msg: String, yesLabel: String = "Yes", onYes: () -> Unit) {
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setMessage(msg)
-            .setPositiveButton(yesLabel) { _, _ -> onYes() }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    fun showDialog(title: String, body: View, buttonLabel: String = "Close") {
-        val scroll = ScrollView(this).apply {
-            setPadding(Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 8),
-                Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 8))
-            addView(body)
-        }
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(scroll)
-            .setPositiveButton(buttonLabel, null)
-            .show()
-    }
-
-    fun openTab(url: String) {
-        // smmten.com pages (captcha, Google login, signup, gateway)
-        // open in the in-app browser tab so the session cookies can
-        // be imported back into the app. Everything else: Custom Tab.
-        if (url.startsWith(Net.PANEL)) {
-            try {
-                startActivity(
-                    Intent(this, WebAuthActivity::class.java).putExtra("url", url)
-                )
-                return
-            } catch (_: Exception) {}
-        }
-        try {
-            CustomTabsIntent.Builder()
-                .setShowTitle(true)
-                .build()
-                .launchUrl(this, Uri.parse(url))
-        } catch (_: Exception) {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-            } catch (_: Exception) {
-                toast("Could not open link")
-            }
-        }
-    }
-
-    fun shareApp() {
-        val text = Manager.config.shareText.ifBlank { "Download the SMM TEN app" } +
+    private fun shareApp() {
+        val shareText = Manager.config.shareText.ifBlank { "Download the SMM TEN app" } +
             "\n" + Manager.config.shareLink
         startActivity(
             Intent.createChooser(
                 Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
-                    putExtra(Intent.EXTRA_TEXT, text)
+                    putExtra(Intent.EXTRA_TEXT, shareText)
                 }, "Share SMM TEN"
             )
         )
     }
 
-    // ---------------- startup: manager, session, update, popup ----------------
+    private data class InboxRow(val title: String, val body: String, val url: String)
+
+    private fun showInbox() {
+        PushService.markAllRead(this)
+        refreshBell()
+        val local = PushService.loadInbox(this).map { InboxRow(it.title, it.body, it.url) }
+        val loading = AlertDialog.Builder(this)
+            .setTitle("Notifications")
+            .setMessage("Loading…")
+            .setNegativeButton("Close", null)
+            .show()
+        Net.run({ Manager.fetchInbox(this) }) { remote ->
+            loading.dismiss()
+            val rows = (local + remote.map { InboxRow(it.title, it.body, it.linkUrl) })
+                .distinctBy { it.title + "|" + it.body }
+            if (rows.isEmpty()) {
+                AlertDialog.Builder(this)
+                    .setTitle("Notifications")
+                    .setMessage("No notifications yet.")
+                    .setPositiveButton("OK", null)
+                    .show()
+                return@run
+            }
+            val labels = rows.map {
+                if (it.body.isBlank()) it.title else "${it.title}\n${it.body}"
+            }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("Notifications")
+                .setItems(labels) { _, which ->
+                    val url = rows[which].url
+                    if (url.startsWith("https://")) {
+                        if (handleUrl(url).not()) webView.loadUrl(url)
+                    }
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
+    }
+
+    // ---------------- App Manager: config / update ----------------
 
     private fun startup() {
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -663,23 +606,14 @@ class MainActivity : AppCompatActivity() {
                 this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001
             )
         }
+        PushService.ensureChannel(this)
         PushService.refreshToken(this)
+        refreshBell()
         Net.bg {
             Manager.registerDevice(this)
             val cfg = Manager.fetchConfig(this)
             val update = Manager.checkUpdate(this)
-            if (Panel.loggedIn) {
-                val ok = Panel.checkSession(this)
-                if (!ok) {
-                    Net.ui {
-                        toast("Session expired. Please sign in again.")
-                        navigate("login", replace = true)
-                    }
-                }
-            }
             Net.ui {
-                refreshShell()
-                rebuildDrawer()
                 if (cfg.maintenance || update?.maintenance == true) {
                     maintenanceDialog(
                         cfg.maintenanceMessage.ifBlank {
@@ -687,64 +621,88 @@ class MainActivity : AppCompatActivity() {
                         }
                     )
                 } else {
-                    cfg.popup?.let { showManagerPopup(it) }
+                    cfg.banner?.let { showBanner(it) }
+                    cfg.popup?.let { showPopup(it) }
                     if (update != null && update.available && !updateChecked) {
                         updateChecked = true
                         updateDialog(update)
                     }
-                    if (Panel.loggedIn) checkBroadcast()
                 }
             }
         }
     }
 
-    private fun checkBroadcast() {
-        Net.bg {
-            val b = ManagerBroadcast.get(this) ?: return@bg
-            Net.ui {
-                val body = Ui.column(this).apply {
-                    addView(Ui.text(this@MainActivity, b.body, 15f))
-                }
-                AlertDialog.Builder(this)
-                    .setTitle(b.title.ifBlank { "Announcement" })
-                    .setView(ScrollView(this).apply {
-                        setPadding(Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 10),
-                            Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 10))
-                        addView(body)
-                    })
-                    .setPositiveButton("OK") { _, _ ->
-                        Net.bg { Panel.markBroadcastSeen(this, b.id) }
-                    }
-                    .show()
-            }
+    private fun showBanner(banner: Manager.Popup) {
+        if (banner.title.isBlank() && banner.body.isBlank()) return
+        if (banner.id.isNotBlank() && Store.get(this, "banner_seen") == banner.id) return
+        bannerBox.removeAllViews()
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(ORANGE, PINK)
+            )
+            setPadding(dp(14), dp(10), dp(8), dp(10))
         }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        if (banner.title.isNotBlank()) col.addView(text(banner.title, 14f, true))
+        if (banner.body.isNotBlank()) col.addView(text(banner.body, 12.5f))
+        bar.addView(col)
+        if (banner.buttonText.isNotBlank() && banner.buttonLink.startsWith("https://")) {
+            bar.addView(text(banner.buttonText, 13f, true, Color.WHITE).apply {
+                background = rounded(Color.argb(60, 0, 0, 0), 12f)
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                isClickable = true
+                setOnClickListener {
+                    if (!handleUrl(banner.buttonLink)) webView.loadUrl(banner.buttonLink)
+                }
+            })
+        }
+        bar.addView(text("✕", 15f, true, Color.WHITE, Gravity.CENTER).apply {
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            isClickable = true
+            setOnClickListener {
+                if (banner.id.isNotBlank()) Store.put(this@MainActivity, "banner_seen", banner.id)
+                bannerBox.removeAllViews()
+            }
+        })
+        bannerBox.addView(bar)
     }
 
-    private fun showManagerPopup(popup: Manager.Popup) {
+    private fun showPopup(popup: Manager.Popup) {
         if (popup.id.isNotBlank() && popupShownFor == popup.id) return
-        if (popup.id.isNotBlank() &&
-            Store.get(this, "popup_seen") == popup.id
-        ) return
+        if (popup.id.isNotBlank() && Store.get(this, "popup_seen") == popup.id) return
         popupShownFor = popup.id
-        val body = Ui.column(this)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         if (popup.imageUrl.startsWith("https://")) {
-            val img = android.widget.ImageView(this).apply {
+            val img = ImageView(this).apply {
                 adjustViewBounds = true
+                scaleType = ImageView.ScaleType.CENTER_CROP
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 180)
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(180)
                 )
-                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
             }
-            Ui.loadImage(this, popup.imageUrl, img)
+            Net.bg {
+                val bytes = Net.downloadBytes(popup.imageUrl)
+                if (bytes != null) {
+                    val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bmp != null) Net.ui { img.setImageBitmap(bmp) }
+                }
+            }
             body.addView(img)
-            body.addView(Ui.spacer(this, 12))
         }
-        if (popup.body.isNotBlank()) body.addView(Ui.text(this, popup.body, 15f))
+        if (popup.body.isNotBlank()) {
+            body.addView(text(popup.body, 15f, false, Color.parseColor("#1B1230")).apply {
+                setPadding(0, dp(12), 0, 0)
+            })
+        }
         val dialog = AlertDialog.Builder(this)
             .setTitle(popup.title.ifBlank { "SMM TEN" })
             .setView(ScrollView(this).apply {
-                setPadding(Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 10),
-                    Ui.dp(this@MainActivity, 20), Ui.dp(this@MainActivity, 10))
+                setPadding(dp(20), dp(16), dp(20), dp(16))
                 addView(body)
             })
             .setNegativeButton("Close") { _, _ ->
@@ -753,7 +711,7 @@ class MainActivity : AppCompatActivity() {
         if (popup.buttonText.isNotBlank() && popup.buttonLink.startsWith("https://")) {
             dialog.setPositiveButton(popup.buttonText) { _, _ ->
                 if (popup.id.isNotBlank()) Store.put(this, "popup_seen", popup.id)
-                openTab(popup.buttonLink)
+                if (!handleUrl(popup.buttonLink)) webView.loadUrl(popup.buttonLink)
             }
         }
         dialog.show()
@@ -768,7 +726,18 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    fun updateDialog(update: Manager.Update) {
+    private fun checkUpdate(manual: Boolean) {
+        Net.run({ Manager.checkUpdate(this) }) { update ->
+            when {
+                update != null && update.available -> updateDialog(update)
+                manual -> Toast.makeText(
+                    this, "You are on the latest version.", Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun updateDialog(update: Manager.Update) {
         val sizeMb = if (update.apkSize > 0) {
             " (" + String.format("%.1f MB", update.apkSize / 1048576.0) + ")"
         } else ""
@@ -787,31 +756,34 @@ class MainActivity : AppCompatActivity() {
 
     private fun startUpdate(update: Manager.Update) {
         if (update.apkUrl.isBlank()) {
-            toast("Update link not available yet")
+            Toast.makeText(this, "Update link not available yet", Toast.LENGTH_SHORT).show()
             return
         }
-        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
-            setPadding(Ui.dp(this@MainActivity, 24), Ui.dp(this@MainActivity, 16),
-                Ui.dp(this@MainActivity, 24), Ui.dp(this@MainActivity, 16))
+            setPadding(dp(24), dp(16), dp(24), dp(16))
         }
         val dialog = AlertDialog.Builder(this)
             .setTitle("Downloading update…")
-            .setView(progress)
+            .setView(bar)
             .setCancelable(false)
             .show()
         Manager.downloadAndInstall(
             this, update.apkUrl,
-            onProgress = { p -> progress.progress = p },
+            onProgress = { p -> bar.progress = p },
             onDone = { ok ->
                 dialog.dismiss()
-                if (!ok) toast("Download failed. Try again.")
+                if (!ok) Toast.makeText(
+                    this, "Download failed. Try again.", Toast.LENGTH_SHORT
+                ).show()
             }
         )
     }
-}
 
-/** Panel broadcast popup, kept apart so MainActivity stays readable. */
-object ManagerBroadcast {
-    fun get(ctx: android.content.Context): Panel.Broadcast? = Panel.activeBroadcast(ctx)
+    companion object {
+        private const val HOME = "https://smmten.com"
+        private val NAVY = Color.parseColor("#0B1026")
+        private val ORANGE = Color.parseColor("#FF6A00")
+        private val PINK = Color.parseColor("#F7255E")
+    }
 }
