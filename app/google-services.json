@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "142613468248",
+    "project_id": "smmten-app",
+    "storage_bucket": "smmten-app.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:142613468248:android:5f1560dbf815540943262d",
+        "android_client_info": {
+          "package_name": "com.smmten.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBMgsX3lHuDS30YLZrzctP7eDAGAQv56ao"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
