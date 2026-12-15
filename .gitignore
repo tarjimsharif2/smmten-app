@@ -1,0 +1,10 @@
+*.iml
+.gradle/
+local.properties
+/build/
+/app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+# NOTE: app/google-services.json IS committed once Firebase is created
+# (it is a client config, not a secret), same as ePlayHD.
