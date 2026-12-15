@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.SmmTen" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#F7255E</item>
+        <item name="colorSecondary">#FF6A00</item>
+        <item name="android:windowBackground">#120A24</item>
+        <item name="android:statusBarColor">#1B1230</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:navigationBarColor">#1B1230</item>
+    </style>
+</resources>
