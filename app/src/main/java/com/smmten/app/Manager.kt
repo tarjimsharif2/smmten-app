@@ -68,8 +68,10 @@ object Manager {
             val body = JSONObject().apply {
                 put("fingerprint", fingerprint(ctx))
                 put("event", if (isInstall) "install" else "heartbeat")
-                if (Panel.user.username.isNotBlank()) put("username", Panel.user.username)
-                if (Panel.user.email.isNotBlank()) put("email", Panel.user.email)
+                val linkedUser = Store.get(ctx, "username")
+                if (linkedUser.isNotBlank()) put("username", linkedUser)
+                val linkedEmail = Store.get(ctx, "email")
+                if (linkedEmail.isNotBlank()) put("email", linkedEmail)
                 put("brand", Build.BRAND)
                 put("model", Build.MODEL)
                 put("manufacturer", Build.MANUFACTURER)
