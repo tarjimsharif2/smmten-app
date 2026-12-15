@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -100,7 +102,7 @@ val decodeIcons = tasks.register("decodeIcons") {
                 val dest = File(out, "$density/$fileName")
                 dest.parentFile.mkdirs()
                 dest.writeBytes(
-                    java.util.Base64.getMimeDecoder()
+                    Base64.getMimeDecoder()
                         .decode(f.readText())
                 )
             }
