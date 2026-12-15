@@ -66,6 +66,15 @@ android {
             )
         }
     }
+    // Launcher PNGs are stored as .b64 text in app/icon-b64 (binary
+    // files cannot go through the GitHub contents API) and decoded
+    // into a generated res dir at build time. They must NOT live in
+    // src/main/res: the resource merger rejects .b64 files there.
+    sourceSets {
+        getByName("main") {
+            res.srcDir(layout.buildDirectory.dir("generated/iconRes"))
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -74,6 +83,30 @@ android {
         jvmTarget = "17"
     }
 }
+
+val decodeIcons = tasks.register("decodeIcons") {
+    val srcDir = layout.projectDirectory.dir("icon-b64")
+    val outDir = layout.buildDirectory.dir("generated/iconRes")
+    inputs.dir(srcDir)
+    outputs.dir(outDir)
+    doLast {
+        val out = outDir.get().asFile
+        srcDir.asFile.listFiles { f -> f.name.endsWith(".png.b64") }
+            ?.forEach { f ->
+                // mipmap-mdpi-ic_launcher.png.b64 -> mipmap-mdpi/ic_launcher.png
+                val base = f.name.removeSuffix(".b64")
+                val density = base.substringBefore("-ic_")
+                val fileName = "ic_" + base.substringAfter("-ic_")
+                val dest = File(out, "$density/$fileName")
+                dest.parentFile.mkdirs()
+                dest.writeBytes(
+                    java.util.Base64.getMimeDecoder()
+                        .decode(f.readText())
+                )
+            }
+    }
+}
+tasks.named("preBuild") { dependsOn(decodeIcons) }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
