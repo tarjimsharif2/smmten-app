@@ -41,11 +41,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".WebAuthActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden"
-            android:exported="false"
-            android:windowSoftInputMode="adjustResize" />
 
         <service
             android:name=".PushService"
